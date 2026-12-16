@@ -1,0 +1,104 @@
+name: 02 Fitness - Immutable TEST release
+on:
+  workflow_dispatch:
+    inputs:
+      source_ci_run_id:
+        description: Successful 01 Fitness main CI run for the current main commit
+        required: true
+        type: string
+      confirmation:
+        description: PUBLISH FITNESS TEST
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: fitness-test-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'Mitch1802/fitness-app-platform' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate manual publication and upstream CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_CI_RUN_ID: ${{ inputs.source_ci_run_id }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: python3 scripts/imr_fitness_release.py preflight
+      - name: Build local candidate images
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 --label org.opencontainers.image.source=https://github.com/Mitch1802/fitness-app-platform --label org.opencontainers.image.revision="$GITHUB_SHA" --label org.imr.channel=test --file docker/django/Dockerfile --tag fitness-ci-api:local .
+          docker build --platform linux/amd64 --label org.opencontainers.image.source=https://github.com/Mitch1802/fitness-app-platform --label org.opencontainers.image.revision="$GITHUB_SHA" --label org.imr.channel=test --file docker/nginx/Dockerfile --build-arg APP_VERSION=test --tag fitness-ci-nginx:local .
+      - name: Check Django configuration, migrations and tests
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --entrypoint bash \
+            -e DJANGO_SECRET_KEY=synthetic-ci-only-not-a-deployment-secret \
+            -e SQLITE_DB_PATH=/tmp/fitness-ci.sqlite3 \
+            -e ALLOWED_HOSTS=localhost,127.0.0.1 \
+            fitness-ci-api:local -ec '
+              python manage.py check
+              python manage.py makemigrations --check --dry-run
+              python manage.py test --noinput
+            '
+      - name: Smoke-test isolated API, frontend and SQLite
+        run: |
+          set -euo pipefail
+          docker network create --internal fitness-ci-network
+          docker volume create fitness-ci-db
+          docker run -d --name fitness-ci-api --network fitness-ci-network --network-alias api \
+            --mount source=fitness-ci-db,target=/app/db \
+            -e DJANGO_SECRET_KEY=synthetic-ci-only-not-a-deployment-secret \
+            -e DJANGO_DEBUG=False -e SQLITE_DB_PATH=/app/db/db.sqlite3 \
+            -e ALLOWED_HOSTS=localhost,127.0.0.1 \
+            -e CORS_ALLOWED_ORIGINS=http://localhost \
+            fitness-ci-api:local /start
+          docker run -d --name fitness-ci-nginx --network fitness-ci-network fitness-ci-nginx:local
+          for i in $(seq 1 60); do
+            if docker exec fitness-ci-nginx wget -qO- http://127.0.0.1/api/v1/auth/status/ > "$RUNNER_TEMP/fitness-auth.json"; then
+              break
+            fi
+            sleep 2
+          done
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1])) == {"authenticated":False}' "$RUNNER_TEMP/fitness-auth.json"
+          docker exec fitness-ci-nginx wget -qO- http://127.0.0.1/ | grep -qi '<html'
+          docker exec fitness-ci-api python manage.py migrate --check
+          docker exec fitness-ci-api python -c 'import sqlite3; db=sqlite3.connect("file:/app/db/db.sqlite3?mode=ro",uri=True); assert db.execute("PRAGMA integrity_check").fetchall()==[("ok",)]; assert db.execute("SELECT COUNT(*) FROM django_migrations").fetchone()[0]>0'
+      - name: Publish only smoke-tested immutable images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_CI_RUN_ID: ${{ inputs.source_ci_run_id }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: python3 scripts/imr_fitness_release.py publish
+      - name: Upload immutable TEST release manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fitness-test-release-v1
+          path: ${{ runner.temp }}/fitness-test-release.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Synthetic smoke-test diagnostics
+        if: failure()
+        run: |
+          docker logs --tail 100 fitness-ci-api 2>/dev/null || true
+          docker logs --tail 100 fitness-ci-nginx 2>/dev/null || true
+      - name: Remove isolated CI fixtures
+        if: always()
+        run: |
+          docker rm -f fitness-ci-nginx fitness-ci-api 2>/dev/null || true
+          docker volume rm fitness-ci-db 2>/dev/null || true
+          docker network rm fitness-ci-network 2>/dev/null || true
+
+      - name: Remove GHCR credentials
+        if: always()
+        run: docker logout ghcr.io

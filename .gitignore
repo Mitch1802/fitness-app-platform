@@ -28,7 +28,7 @@ dist/
 *.js.map
 
 # Docker
-.dockerignore
+# Keep the reviewed .dockerignore versioned.
 
 # IDE
 .idea/
